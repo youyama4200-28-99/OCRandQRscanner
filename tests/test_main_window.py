@@ -20,6 +20,7 @@ class FakeCamera:
     def __init__(self) -> None:
         self.current_index = 0
         self.is_open = False
+        self.emit_frames = True
         self.opens = []
         self.unavailable = set()
         self.shade = 20
@@ -33,7 +34,7 @@ class FakeCamera:
         return self.is_open
 
     def read(self):
-        if not self.is_open:
+        if not self.is_open or not self.emit_frames:
             return False, None
         return True, np.full((16, 16, 3), self.shade, dtype=np.uint8)
 
@@ -268,6 +269,80 @@ class MainWindowTests(unittest.TestCase):
         with self.assertLogs("smartscan.ui", level="ERROR"):
             self.tick()
         self.assertIn("new OCR failure", self.window.engine_label.text())
+
+    def test_late_ocr_after_qr_hold_cannot_replace_qr_and_still_sets_cooldown(self) -> None:
+        self.open_window()
+        self.click("認識を一時停止")
+        self.click("認識を再開")
+        earlier_ocr = self.start_ocr()
+        self.qr.recognize.return_value = detected("新しいQR")
+        self.tick(0.125)
+        self.analysis.run_latest()
+        self.tick()
+        self.assertEqual(self.window.mode_label.text(), ScanMode.QR.value)
+        self.assertNotIn("認識中", self.window.engine_label.text())
+
+        self.qr.recognize.return_value = RecognitionResult()
+        self.tick(0.125)
+        self.analysis.run_latest()
+        self.tick()
+        self.assertEqual(self.window.mode_label.text(), ScanMode.QR.value)
+        self.tick(31.0)
+        self.assertEqual(self.window.mode_label.text(), ScanMode.OCR.value)
+        self.assertEqual(len(self.ocr.jobs), 1)
+
+        self.camera.emit_frames = False
+        earlier_ocr.set_result(detected("古いOCR"))
+        self.tick()
+        self.assertIn("新しいQR", self.window.result_box.toPlainText())
+        self.camera.emit_frames = True
+        self.tick(2.0)
+        self.assertEqual(len(self.ocr.jobs), 1)
+        self.tick(1.0)
+        self.assertEqual(len(self.ocr.jobs), 2)
+        self.click("認識を一時停止")
+        self.click("コピー")
+        self.assertIn("新しいQR", self.clipboard.text())
+
+    def test_qr_wins_when_both_jobs_complete_without_a_new_preview_frame(self) -> None:
+        self.open_window()
+        earlier_ocr = self.start_ocr()
+        self.qr.recognize.return_value = detected("同じ周期のQR")
+        self.tick(0.125)
+        self.analysis.run_latest()
+        earlier_ocr.set_result(detected("古いOCR"))
+        self.camera.emit_frames = False
+
+        updates = []
+        result_box = self.window.result_box
+        result_box.textChanged.connect(lambda: updates.append(result_box.toPlainText()))
+        self.tick()
+        self.assertEqual(updates, ["[QR]  信頼度 75.0%\n\n同じ周期のQR"])
+        self.assertEqual(self.window.mode_label.text(), ScanMode.QR.value)
+        self.camera.emit_frames = True
+        self.click("クリア")
+        self.tick()
+        self.assertEqual(result_box.toPlainText(), "")
+        self.assertEqual(len(self.analysis.jobs), 2)
+
+    def test_ocr_polygon_cannot_return_during_qr_hold(self) -> None:
+        self.open_window()
+        self.start_ocr().set_result(detected("枠付きOCR"))
+        self.tick()
+        self.assertNotEqual(self.preview_pixel(), (20, 20, 20))
+
+        self.qr.recognize.return_value = RecognitionResult((RecognizedItem("QR", 1.0),))
+        self.tick(0.125)
+        self.analysis.run_latest()
+        self.tick()
+        self.assertEqual(self.window.mode_label.text(), ScanMode.QR.value)
+
+        self.qr.recognize.return_value = RecognitionResult()
+        self.tick(0.125)
+        self.analysis.run_latest()
+        self.tick()
+        self.assertEqual(self.window.mode_label.text(), ScanMode.QR.value)
+        self.assertEqual(self.preview_pixel(), (20, 20, 20))
 
     def test_copy_buttons_preserve_formatted_display_and_original_text(self) -> None:
         self.open_window()

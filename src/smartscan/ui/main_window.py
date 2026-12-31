@@ -244,7 +244,7 @@ class MainWindow(QMainWindow):
     def _tick(self) -> None:
         started_at = time.monotonic()
         self._tick_started_at = started_at
-        self._tick_stage = "collect_ocr_result"
+        self._tick_stage = "collect_results"
         try:
             self._process_tick()
         except Exception:
@@ -260,8 +260,8 @@ class MainWindow(QMainWindow):
 
     def _process_tick(self) -> None:
         self._collect_camera_scan_result()
-        self._collect_ocr_result()
         self._collect_analysis_result()
+        self._collect_ocr_result()
         self._tick_stage = "camera_read"
         stage_started_at = time.perf_counter()
         ok, frame = self._camera.read()
@@ -295,7 +295,6 @@ class MainWindow(QMainWindow):
         overlay_result = RecognitionResult()
         if qr_result.items:
             overlay_result = qr_result
-            self._publish("QR", qr_result)
         elif decision.run_ocr:
             logger.info("Submitting PaddleOCR job; frame=%d", self._frame_count)
             future = self._executor.submit(recognize_in_worker, frame.copy())
@@ -347,6 +346,14 @@ class MainWindow(QMainWindow):
             return
         try:
             qr_result, gate_score = future.result()
+            if qr_result.items:
+                if not self._last_qr_result.items:
+                    # This QR supersedes earlier OCR. Keep any running job tracked for cooldown.
+                    self._recognition_generation += 1
+                    self._reset_ocr_display()
+                self._policy.qr_detected(time.monotonic())
+                self._set_mode(ScanMode.QR)
+                self._publish("QR", qr_result)
             self._last_qr_result = qr_result
             self._last_gate_score = gate_score
             self.score_label.setText(f"文字スコア: {gate_score:.4f}")
@@ -519,10 +526,13 @@ class MainWindow(QMainWindow):
         self._last_analysis_submitted_at = float("-inf")
         self._last_qr_result = RecognitionResult()
         self._last_gate_score = float("-inf")
-        self._last_ocr_result = RecognitionResult()
-        self._last_ocr_result_at = float("-inf")
         self._policy.reset_qr_hold()
         self.score_label.setText("文字スコア: --")
+        self._reset_ocr_display()
+
+    def _reset_ocr_display(self) -> None:
+        self._last_ocr_result = RecognitionResult()
+        self._last_ocr_result_at = float("-inf")
         self.engine_label.setText(self._engine_status)
 
     def _set_live_mode(self) -> None:
