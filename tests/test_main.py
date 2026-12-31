@@ -8,7 +8,7 @@ from smartscan.__main__ import default_config_path
 
 class MainTests(unittest.TestCase):
     def test_frozen_config_is_next_to_executable(self) -> None:
-        executable = str(Path("C:/Apps/SmartScan/SmartScan.exe"))
+        executable = str(Path.cwd() / "Apps" / "SmartScan" / "SmartScan.exe")
         with (
             patch.object(sys, "frozen", True, create=True),
             patch.object(sys, "executable", executable),

@@ -10,6 +10,7 @@ Polygon = tuple[Point, ...]
 class ScanMode(str, Enum):
     STARTING = "準備中"
     SEARCHING = "探索中"
+    PAUSED = "一時停止中"
     QR = "QR"
     OCR = "OCR"
     ERROR = "エラー"

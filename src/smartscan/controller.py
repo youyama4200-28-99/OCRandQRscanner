@@ -27,7 +27,7 @@ class AutoSwitchPolicy:
         self, *, now: float, qr_found: bool, text_score: float, ocr_busy: bool
     ) -> ScanDecision:
         if qr_found:
-            self._qr_until = now + self.qr_hold_seconds
+            self.qr_detected(now)
             return ScanDecision(ScanMode.QR, False)
         if now < self._qr_until:
             return ScanDecision(ScanMode.QR, False)
@@ -39,6 +39,12 @@ class AutoSwitchPolicy:
             return ScanDecision(ScanMode.OCR, run_ocr)
         return ScanDecision(ScanMode.SEARCHING, False)
 
+    def qr_detected(self, now: float) -> None:
+        self._qr_until = now + self.qr_hold_seconds
+
     def ocr_completed(self, now: float) -> None:
         """Start the OCR cooldown at completion, not at submission."""
         self._last_ocr_started = now
+
+    def reset_qr_hold(self) -> None:
+        self._qr_until = 0.0
