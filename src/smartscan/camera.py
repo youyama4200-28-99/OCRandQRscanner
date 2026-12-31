@@ -145,6 +145,11 @@ class Camera:
             self._last_read_sequence = self._latest_sequence
         return True, frame
 
+    def discard_pending_frame(self) -> None:
+        """Skip frames already published by the capture thread."""
+        with self._frame_lock:
+            self._last_read_sequence = self._latest_sequence
+
     def _capture_loop(
         self,
         capture: Any,

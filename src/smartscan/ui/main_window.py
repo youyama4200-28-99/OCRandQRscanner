@@ -66,7 +66,9 @@ class MainWindow(QMainWindow):
                 log_level,
             ),
         )
-        self._ocr_future: Future[RecognitionResult] | None = None
+        self._recognition_paused = False
+        self._recognition_generation = 0
+        self._ocr_job: tuple[int, Future[RecognitionResult]] | None = None
         self._camera_scan_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="camera-discovery"
         )
@@ -74,20 +76,21 @@ class MainWindow(QMainWindow):
         self._analysis_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="frame-analysis"
         )
-        self._analysis_future: Future[tuple[int, RecognitionResult, float]] | None = None
+        self._analysis_job: tuple[int, Future[tuple[RecognitionResult, float]]] | None = None
         self._analysis_interval_seconds = max(
             1 / settings.camera.fps,
             recognition.qr_scan_interval_frames / settings.camera.fps,
         )
-        self._last_analysis_submitted_at = 0.0
+        self._last_analysis_submitted_at = float("-inf")
         self._updating_camera_combo = False
         self._last_ocr_result = RecognitionResult()
-        self._last_ocr_result_at = 0.0
+        self._last_ocr_result_at = float("-inf")
+        self._last_result_header = ""
         self._last_text = ""
         self._current_mode: ScanMode | None = None
         self._frame_count = 0
         self._last_qr_result = RecognitionResult()
-        self._last_gate_score = 0.0
+        self._last_gate_score = float("-inf")
         self._preview_fps_window_started = time.monotonic()
         self._preview_fps_frames = 0
         self._tick_started_at = 0.0
@@ -145,6 +148,11 @@ class MainWindow(QMainWindow):
         title = QLabel("SmartScan", objectName="title")
         subtitle = QLabel("QR / OCR 自動認識", objectName="subtitle")
         self.mode_label = QLabel(ScanMode.STARTING.value, objectName="modeBadge")
+        self.pause_button = QPushButton("認識を一時停止")
+        self.pause_button.clicked.connect(self._toggle_recognition)
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(self.mode_label, 1)
+        mode_row.addWidget(self.pause_button)
         camera_title = QLabel("カメラ", objectName="sectionTitle")
         camera_row = QHBoxLayout()
         self.camera_combo = QComboBox()
@@ -169,17 +177,22 @@ class MainWindow(QMainWindow):
         button_row = QHBoxLayout()
         copy_button = QPushButton("コピー")
         copy_button.clicked.connect(self._copy_result)
+        copy_text_button = QPushButton("本文をコピー")
+        copy_text_button.clicked.connect(self._copy_result_text)
         clear_button = QPushButton("クリア")
         clear_button.clicked.connect(self._clear_result)
         button_row.addWidget(copy_button)
+        button_row.addWidget(copy_text_button)
         button_row.addWidget(clear_button)
         reconnect_button = QPushButton("カメラを再接続")
         reconnect_button.clicked.connect(self._reconnect_camera)
         log_button = QPushButton("ログフォルダーを開く")
         log_button.setEnabled(self._log_path is not None)
         log_button.clicked.connect(self._open_log_directory)
-        for widget in (title, subtitle, self.mode_label, camera_title):
+        for widget in (title, subtitle):
             layout.addWidget(widget)
+        layout.addLayout(mode_row)
+        layout.addWidget(camera_title)
         layout.addLayout(camera_row)
         layout.addWidget(self.camera_status_label)
         layout.addWidget(self.preview_fps_label)
@@ -221,10 +234,10 @@ class MainWindow(QMainWindow):
                 device=recognition.openvino_device,
             )
             devices = ", ".join(self._gate.info.execution_devices)
-            self.engine_label.setText(f"OpenVINO: {devices}\nPaddleOCR: 初回OCR時に初期化")
+            self._set_engine_status(f"OpenVINO: {devices}\nPaddleOCR: 初回OCR時に初期化")
         except Exception as exc:
             logger.exception("OpenVINO initialization failed; continuing without gate")
-            self.engine_label.setText(
+            self._set_engine_status(
                 f"OpenVINO初期化失敗: {type(exc).__name__}: {exc}\nOCRゲートを常時許可"
             )
 
@@ -236,7 +249,7 @@ class MainWindow(QMainWindow):
             self._process_tick()
         except Exception:
             logger.exception("Unexpected frame processing error; stage=%s", self._tick_stage)
-            self.engine_label.setText(f"フレーム処理エラー: {self._tick_stage}（ログを確認）")
+            self._set_engine_status(f"フレーム処理エラー: {self._tick_stage}（ログを確認）")
         finally:
             duration = time.monotonic() - started_at
             self._last_tick_duration = duration
@@ -259,45 +272,50 @@ class MainWindow(QMainWindow):
             frame = cv2.flip(frame, 1)
         now = time.monotonic()
         self._frame_count += 1
+        mode = ScanMode.PAUSED
+        overlay_result = RecognitionResult()
+        if not self._recognition_paused:
+            mode, overlay_result = self._recognize_frame(frame, now)
+        self._set_mode(mode)
+        self._tick_stage = "preview_render"
+        stage_started_at = time.perf_counter()
+        self._draw_polygons(frame, overlay_result, mode)
+        self._show_frame(frame)
+        self._record_preview_frame()
+        self._log_slow_stage("preview_render", stage_started_at, 0.1)
+
+    def _recognize_frame(self, frame: Any, now: float) -> tuple[ScanMode, RecognitionResult]:
         qr_result = self._last_qr_result
         decision = self._policy.decide(
             now=now,
             qr_found=bool(qr_result.items),
             text_score=self._last_gate_score,
-            ocr_busy=self._ocr_future is not None,
+            ocr_busy=self._ocr_job is not None,
         )
-        self._set_mode(decision.mode)
         overlay_result = RecognitionResult()
         if qr_result.items:
             overlay_result = qr_result
             self._publish("QR", qr_result)
         elif decision.run_ocr:
-            self.engine_label.setText("PaddleOCR: 認識中…")
             logger.info("Submitting PaddleOCR job; frame=%d", self._frame_count)
-            self._ocr_future = self._executor.submit(recognize_in_worker, frame.copy())
+            future = self._executor.submit(recognize_in_worker, frame.copy())
+            self._ocr_job = (self._recognition_generation, future)
+            self.engine_label.setText("PaddleOCR: 認識中…")
         elif now - self._last_ocr_result_at < self.settings.recognition.result_hold_seconds:
             overlay_result = self._last_ocr_result
         self._maybe_submit_analysis(frame, now)
-        self._tick_stage = "preview_render"
-        stage_started_at = time.perf_counter()
-        self._draw_polygons(frame, overlay_result, decision.mode)
-        self._show_frame(frame)
-        self._record_preview_frame()
-        self._log_slow_stage("preview_render", stage_started_at, 0.1)
+        return decision.mode, overlay_result
 
     def _maybe_submit_analysis(self, frame: Any, now: float) -> None:
-        if self._analysis_future is not None:
+        if self._analysis_job is not None:
             return
         if now - self._last_analysis_submitted_at < self._analysis_interval_seconds:
             return
         self._last_analysis_submitted_at = now
-        self._analysis_future = self._analysis_executor.submit(
-            self._analyze_frame,
-            frame.copy(),
-            self._camera.current_index,
-        )
+        future = self._analysis_executor.submit(self._analyze_frame, frame.copy())
+        self._analysis_job = (self._recognition_generation, future)
 
-    def _analyze_frame(self, frame: Any, camera_index: int) -> tuple[int, RecognitionResult, float]:
+    def _analyze_frame(self, frame: Any) -> tuple[RecognitionResult, float]:
         started_at = time.perf_counter()
         qr_result = self._qr.recognize(frame)
         qr_elapsed = time.perf_counter() - started_at
@@ -316,28 +334,25 @@ class MainWindow(QMainWindow):
                     "Slow background analysis; stage=openvino_gate elapsed_ms=%.1f",
                     gate_elapsed * 1000,
                 )
-        return camera_index, qr_result, gate_score
+        return qr_result, gate_score
 
     def _collect_analysis_result(self) -> None:
-        future = self._analysis_future
-        if future is None or not future.done():
+        if self._analysis_job is None:
             return
-        self._analysis_future = None
+        generation, future = self._analysis_job
+        if not future.done():
+            return
+        self._analysis_job = None
+        if generation != self._recognition_generation:
+            return
         try:
-            camera_index, qr_result, gate_score = future.result()
-            if camera_index != self._camera.current_index:
-                logger.info(
-                    "Discarding analysis from previous camera; result_index=%d current_index=%d",
-                    camera_index,
-                    self._camera.current_index,
-                )
-                return
+            qr_result, gate_score = future.result()
             self._last_qr_result = qr_result
             self._last_gate_score = gate_score
             self.score_label.setText(f"文字スコア: {gate_score:.4f}")
         except Exception as exc:
             logger.exception("Background frame analysis failed; disabling OpenVINO gate")
-            self.engine_label.setText(f"フレーム解析失敗: {exc}\nOCRゲートを常時許可")
+            self._set_engine_status(f"フレーム解析失敗: {exc}\nOCRゲートを常時許可")
             self._gate = None
 
     @staticmethod
@@ -382,11 +397,15 @@ class MainWindow(QMainWindow):
                     )
 
     def _collect_ocr_result(self) -> None:
-        future = self._ocr_future
-        if future is None or not future.done():
+        if self._ocr_job is None:
             return
-        self._ocr_future = None
+        generation, future = self._ocr_job
+        if not future.done():
+            return
+        self._ocr_job = None
         self._policy.ocr_completed(time.monotonic())
+        if generation != self._recognition_generation:
+            return
         try:
             result = future.result()
             self._last_ocr_result = result
@@ -394,25 +413,32 @@ class MainWindow(QMainWindow):
             if result.items:
                 self._publish("OCR", result)
             device = ", ".join(self._gate.info.execution_devices) if self._gate else "無効"
-            self.engine_label.setText(f"OpenVINO: {device}\nPaddleOCR: 利用可能")
+            self._set_engine_status(f"OpenVINO: {device}\nPaddleOCR: 利用可能")
         except Exception as exc:
             logger.exception("PaddleOCR future failed")
-            self.engine_label.setText(f"PaddleOCRエラー: {type(exc).__name__}: {exc}")
+            self._set_engine_status(f"PaddleOCRエラー: {type(exc).__name__}: {exc}")
+
+    def _set_engine_status(self, text: str) -> None:
+        self._engine_status = text
+        self.engine_label.setText(text)
 
     def _publish(self, kind: str, result: RecognitionResult) -> None:
         text = result.text
-        if not text or text == self._last_text:
+        if not text:
+            return
+        confidence = result.average_confidence
+        header = f"[{kind}]  信頼度 {confidence * 100:.1f}%"
+        if text == self._last_text and header == self._last_result_header:
             return
         self._last_text = text
+        self._last_result_header = header
         logger.info(
             "Recognition result published; kind=%s items=%d average_confidence=%.3f",
             kind,
             len(result.items),
-            result.average_confidence,
+            confidence,
         )
-        self.result_box.setPlainText(
-            f"[{kind}]  信頼度 {result.average_confidence * 100:.1f}%\n\n{text}"
-        )
+        self.result_box.setPlainText(f"{header}\n\n{text}")
 
     def _set_mode(self, mode: ScanMode) -> None:
         if mode is self._current_mode:
@@ -423,6 +449,7 @@ class MainWindow(QMainWindow):
             ScanMode.QR: ("#123f2d", "#64e6a5"),
             ScanMode.OCR: ("#3d3212", "#ffd166"),
             ScanMode.SEARCHING: ("#163d52", "#62d5ff"),
+            ScanMode.PAUSED: ("#303c47", "#e8eef3"),
         }
         background, foreground = colors.get(mode, ("#3b2630", "#ff8fa3"))
         self.mode_label.setStyleSheet(
@@ -465,18 +492,50 @@ class MainWindow(QMainWindow):
         self.preview.setPixmap(QPixmap.fromImage(image))
 
     def _copy_result(self) -> None:
-        QApplication.clipboard().setText(self.result_box.toPlainText())
+        if self._last_text:
+            QApplication.clipboard().setText(self.result_box.toPlainText())
+
+    def _copy_result_text(self) -> None:
+        if self._last_text:
+            QApplication.clipboard().setText(self._last_text)
 
     def _clear_result(self) -> None:
         self.result_box.clear()
+        self._last_result_header = ""
         self._last_text = ""
+
+    def _toggle_recognition(self) -> None:
+        if self._recognition_paused:
+            self._camera.discard_pending_frame()
+        self._recognition_paused = not self._recognition_paused
+        self.pause_button.setText("認識を再開" if self._recognition_paused else "認識を一時停止")
+        self._reset_recognition()
+        if self._camera.is_open:
+            self._set_live_mode()
+
+    def _reset_recognition(self) -> None:
+        # Keep pending jobs tracked until they finish, while invalidating their output.
+        self._recognition_generation += 1
+        self._last_analysis_submitted_at = float("-inf")
+        self._last_qr_result = RecognitionResult()
+        self._last_gate_score = float("-inf")
+        self._last_ocr_result = RecognitionResult()
+        self._last_ocr_result_at = float("-inf")
+        self._policy.reset_qr_hold()
+        self.score_label.setText("文字スコア: --")
+        self.engine_label.setText(self._engine_status)
+
+    def _set_live_mode(self) -> None:
+        self._set_mode(ScanMode.PAUSED if self._recognition_paused else ScanMode.SEARCHING)
 
     def _reconnect_camera(self) -> None:
         logger.info("Camera reconnect requested by user")
+        self._reset_recognition()
         if not self._camera.open():
             self._show_camera_error()
         else:
             self._reset_preview_fps()
+            self._set_live_mode()
 
     def _start_camera_scan(self) -> None:
         if self._camera_scan_future is not None:
@@ -534,9 +593,10 @@ class MainWindow(QMainWindow):
             previous_index,
             camera_index,
         )
+        self._reset_recognition()
         if self._camera.open(camera_index):
-            self._last_qr_result = RecognitionResult()
             self._reset_preview_fps()
+            self._set_live_mode()
             self.camera_status_label.setText(f"カメラ {camera_index} を使用中")
             return
 
@@ -544,6 +604,8 @@ class MainWindow(QMainWindow):
         restored = self._camera.open(previous_index)
         self._select_camera_combo_value(previous_index)
         if restored:
+            self._reset_preview_fps()
+            self._set_live_mode()
             self.camera_status_label.setText(
                 f"カメラ {camera_index} を開けないため、カメラ {previous_index} に戻しました"
             )

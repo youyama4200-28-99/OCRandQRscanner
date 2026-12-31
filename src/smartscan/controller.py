@@ -42,3 +42,6 @@ class AutoSwitchPolicy:
     def ocr_completed(self, now: float) -> None:
         """Start the OCR cooldown at completion, not at submission."""
         self._last_ocr_started = now
+
+    def reset_qr_hold(self) -> None:
+        self._qr_until = 0.0
