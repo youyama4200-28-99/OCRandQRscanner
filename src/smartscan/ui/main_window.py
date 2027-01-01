@@ -52,7 +52,9 @@ class MainWindow(QMainWindow):
         self.resize(1180, 760)
         self._camera = Camera(settings.camera)
         recognition = settings.recognition
-        self._qr = QrEngine(max_width=recognition.qr_max_width)
+        self._qr = QrEngine(
+            max_width=recognition.qr_max_width, scan_multiple=recognition.qr_scan_multiple
+        )
         log_directory = str(log_path.parent if log_path else Path.cwd() / "logs")
         self._executor = ProcessPoolExecutor(
             max_workers=1,
