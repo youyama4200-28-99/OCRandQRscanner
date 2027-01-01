@@ -82,6 +82,18 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 設定は [config/settings.json](config/settings.json) にあります。日本語は`japan`、英語は`en`です。`openvino_device`は通常`AUTO`を使い、固定する場合は`CPU`、`GPU`、`NPU`を指定します。`ocr_cpu_threads`はOCRワーカーが使うCPUスレッド数、`ocr_interval_seconds`はOCR完了後の待機秒数、`qr_max_width`はQR検出用縮小画像の最大幅です。`camera.scan_max_index`は画面の「再検索」で確認するカメラインデックスの上限、`ui.preview_max_width`は認識解像度を変えずに画面へ転送するプレビューの最大幅です。
 
+同じフレームにある複数のQRをまとめて読み取るには、`recognition`の`qr_scan_multiple`を`true`に設定します。省略または`false`の場合は従来どおり1件ずつ読み取ります。
+
+```json
+{
+  "recognition": {
+    "qr_scan_multiple": true
+  }
+}
+```
+
+読み取れた本文は上の行から、同じ行では左から右へ改行で連結され、結果の表示とコピーに反映されます。画角内の意図しないQRも含まれることがあるため、コピーする前に表示内容を確認してください。複数検出は処理時間が増える場合があります。検出精度はQRの大きさ・間隔・画質に依存し、映った全件を読み取れるとは限りません。複数検出で読み取れない場合は、同じ画像で単一検出を試します。行の判定は [仕様書](docs/SPECIFICATION.md#複数qrの読み取り) を参照してください。
+
 起動後、利用可能なカメラは画面右側のプルダウンから切り替えられます。「再検索」を押すと、現在使用中のカメラを維持したままバックグラウンドで再検出します。画面での選択は現在の起動中だけ有効です。次回起動時の既定値は`camera.index`で指定します。
 
 WindowsではMedia Foundationを優先し、初期化失敗時は一度再試行してからDirectShow＋MJPEGへフォールバックします。Media Foundationのハードウェア変換は、仮想カメラとの初期化を安定させるため無効化しています。画面右側の「プレビュー」表示とログの`Camera capture rate`で実測FPSを確認できます。カメラが要求した解像度・FPSに対応していない場合、実測値はデバイス側の上限になります。

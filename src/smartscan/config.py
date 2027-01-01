@@ -29,6 +29,7 @@ class RecognitionSettings:
     openvino_device: str = "AUTO"
     gate_width: int = 320
     gate_height: int = 180
+    qr_scan_multiple: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +101,8 @@ def validate_settings(settings: AppSettings) -> None:
         raise ValueError("recognition.qr_scan_interval_frames must be positive")
     if recognition.qr_max_width < 160:
         raise ValueError("recognition.qr_max_width must be at least 160")
+    if not isinstance(recognition.qr_scan_multiple, bool):
+        raise ValueError("recognition.qr_scan_multiple must be a JSON boolean")
     if recognition.text_score_threshold < 0:
         raise ValueError("recognition.text_score_threshold must be 0 or greater")
     if min(recognition.gate_width, recognition.gate_height) < 16:
